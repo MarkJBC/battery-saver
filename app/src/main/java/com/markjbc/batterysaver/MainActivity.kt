@@ -7,16 +7,14 @@ import android.os.BatteryManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -34,7 +32,7 @@ class MainActivity : ComponentActivity() {
     private fun check() {
         val running = Shizuku.pingBinder()
         ready = running && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        status = if (ready) "Shizuku is running and allowed" else if (running) "Tap to grant permission" else "Shizuku is not running"
+        status = if (ready) "Shizuku is running and allowed" else if (running) "Tap to grant permission" else "Open Shizuku and tap Start"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,12 +41,7 @@ class MainActivity : ComponentActivity() {
         Shizuku.addBinderDeadListener(dead)
         Shizuku.addRequestPermissionResultListener(result)
         check()
-        setContent {
-            val c = LocalContext.current
-            MaterialTheme(if (isSystemInDarkTheme()) dynamicDarkColorScheme(c) else dynamicLightColorScheme(c)) {
-                App(ready, status) { if (Shizuku.pingBinder() && !ready) Shizuku.requestPermission(1) }
-            }
-        }
+        setContent { AppTheme { App(ready, status) { if (Shizuku.pingBinder() && !ready) Shizuku.requestPermission(1) } } }
     }
 
     override fun onDestroy() {
@@ -56,19 +49,6 @@ class MainActivity : ComponentActivity() {
         Shizuku.removeBinderDeadListener(dead)
         Shizuku.removeRequestPermissionResultListener(result)
         super.onDestroy()
-    }
-}
-
-@Composable
-fun Item(title: String, desc: String, onClick: (() -> Unit)? = null, trailing: @Composable () -> Unit = {}) {
-    ElevatedCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-        Row((if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                Text(desc, style = MaterialTheme.typography.bodyMedium)
-            }
-            trailing()
-        }
     }
 }
 
@@ -88,7 +68,9 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
     var limited by remember { mutableStateOf(prefs.getStringSet("limited", emptySet())!!.toSet()) }
     var frozen by remember { mutableStateOf(prefs.getStringSet("frozen", emptySet())!!.toSet()) }
     val on = remember { mutableStateMapOf<String, Boolean>() }
-    var battery by remember { mutableStateOf("Reading...") }
+    var level by remember { mutableIntStateOf(0) }
+    var detail by remember { mutableStateOf("Reading battery") }
+    var temps by remember { mutableStateOf(listOf<Float>()) }
 
     fun work(block: suspend () -> Unit) {
         if (!ready) { output = "Start Shizuku and grant permission first."; return }
@@ -106,6 +88,18 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
         if (r.first == 0) save(if (yes) limited + p else limited - p, frozen) else output = r.second
         return r.first == 0
     }
+    suspend fun resolution(low: Boolean): Boolean {
+        var cmd = "wm size reset && wm density reset"
+        if (low) {
+            val s = Regex("Physical size: (\\d+)x(\\d+)").find(sh("wm size").second) ?: return false
+            val d = Regex("Physical density: (\\d+)").find(sh("wm density").second) ?: return false
+            val (w, h) = s.destructured
+            cmd = "wm size ${w.toInt() * 3 / 4}x${h.toInt() * 3 / 4} && wm density ${d.groupValues[1].toInt() * 3 / 4}"
+        }
+        val ok = sh(cmd).first == 0
+        if (ok) prefs.edit().putBoolean("lowres", low).apply()
+        return ok
+    }
     suspend fun refresh() { tweaks.forEach { on[it.title] = it.isOn() } }
 
     LaunchedEffect(ready) { if (ready) refresh() }
@@ -120,15 +114,20 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
         val bm = ctx.getSystemService(BatteryManager::class.java)
         while (true) {
             val i = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            if (i != null) battery = "${i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)}%  •  ${i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f} °C  •  ${i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)} mV\nRaw current reading: ${bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)}"
-            delay(2000)
+            if (i != null) {
+                level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
+                val t = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+                temps = (temps + t).takeLast(60)
+                detail = "$t °C, ${i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)} mV, raw current ${bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)}"
+            }
+            delay(3000)
         }
     }
 
     val names = listOf("Home", "Tweaks", "Apps", "Tools")
     val icons = listOf(Icons.Default.Home, Icons.Default.Settings, Icons.Default.List, Icons.Default.Build)
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Battery Saver") }) },
+        topBar = { TopAppBar(title = { Text(if (tab == 0) "Battery Saver" else names[tab]) }) },
         bottomBar = { NavigationBar { names.forEachIndexed { n, name -> NavigationBarItem(tab == n, { tab = n }, { Icon(icons[n], name) }, label = { Text(name) }) } } }
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
@@ -136,23 +135,27 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
             LazyColumn(Modifier.fillMaxSize()) {
                 when (tab) {
                     0 -> item {
-                        Item(if (ready) "Ready" else "Not ready", status, grant)
-                        Item("Battery", battery)
-                        Item("One-tap boost", "Applies recommended tweaks and limits nothing else", { work {
+                        Gauge(level, detail, temps)
+                        Item(if (ready) "Ready" else "Not ready", status, grant) { Icon(if (ready) Icons.Default.CheckCircle else Icons.Default.Warning, null) }
+                        Item("One-tap boost", "Applies the recommended tweaks", { work {
                             val failed = tweaks.filter { it.boost && !it.set(true, prefs) }
                             refresh()
                             output = if (failed.isEmpty()) "Boost applied" else "Failed: " + failed.joinToString { it.title }
-                        } })
-                        Item("Restore everything", "Undoes tweaks, app limits and freezes", { work {
+                        } }) { Icon(Icons.Default.PlayArrow, null) }
+                        Item("Restore everything", "Undoes tweaks, limits, freezes and resolution", { work {
                             var ok = true
                             tweaks.forEach { t -> if (t.keys.any { prefs.contains("${t.ns}:$it") }) ok = t.set(false, prefs) && ok }
                             limited.toList().forEach { ok = limit(it, false) && ok }
                             frozen.toList().forEach { if (sh("pm enable $it").first == 0) save(limited, frozen - it) else ok = false }
+                            if (prefs.getBoolean("lowres", false)) ok = resolution(false) && ok
                             refresh()
                             output = if (ok) "Restored" else "Some items could not be restored"
-                        } })
+                        } }) { Icon(Icons.Default.Refresh, null) }
                     }
-                    1 -> items(tweaks) { t ->
+                    1 -> itemsIndexed(tweaks) { n, t ->
+                        if (n == 0) Header("Screen and power")
+                        if (n == 4) Header("Radios")
+                        if (n == 7) Header("Display and feel")
                         Item(t.title, t.desc) {
                             Switch(on[t.title] == true, { v -> work { if (!t.set(v, prefs)) output = "Your phone rejected this change"; on[t.title] = t.isOn() } })
                         }
@@ -160,20 +163,28 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
                     2 -> {
                         item { OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(16.dp), label = { Text("Search apps") }) }
                         items(apps.filter { it.second.contains(query, true) }) { (p, label) ->
-                            val state = if (p in frozen) "Frozen" else if (p in limited) "Background limited" else p
-                            Item(label, state, { selected = p })
+                            Item(label, if (p in frozen) "Frozen" else if (p in limited) "Background limited" else p, { selected = p })
                         }
                     }
                     else -> item {
+                        Header("Save power now")
+                        Item("Sleep now", "Screen off and force deep doze", { run("input keyevent 223; sleep 2; dumpsys deviceidle force-idle") })
                         Item("Stop limited apps", "Force-stops every app you limited", { if (limited.isNotEmpty()) run(limited.joinToString("; ") { "am force-stop $it" }) })
                         Item("Clear background processes", "Frees cached processes", { run("am kill-all") })
-                        Item("Sleep now", "Screen off and force deep doze until you wake it", { run("input keyevent 223; sleep 2; dumpsys deviceidle force-idle") })
-                        Item("Battery saver on", "Android saver; works when unplugged", { run("cmd power set-mode 1") })
+                        Item("Battery saver on", "Works when unplugged", { run("cmd power set-mode 1") })
                         Item("Battery saver off", "Back to normal power mode", { run("cmd power set-mode 0") })
-                        Item("Power usage report", "What drained the battery since last charge", { run("dumpsys batterystats --charged | grep -A 25 'Estimated power use'") })
+                        Header("Screen resolution")
+                        Item("Lower to 75%", "Less work for the graphics chip; text may look softer", { work { output = if (resolution(true)) "Lowered" else "Could not change resolution" } })
+                        Item("Back to full", "Resets size and density", { work { output = if (resolution(false)) "Reset" else "Could not reset" } })
+                        Header("Find the drain")
+                        Item("Power usage", "Estimated use since last charge", { run("dumpsys batterystats --charged | grep -A 25 'Estimated power use'") })
                         Item("Wake locks", "What is keeping the phone awake", { run("dumpsys power | grep -A 20 'Wake Locks:'") })
+                        Item("Alarms", "Apps that wake the phone most", { run("dumpsys alarm | grep -A 15 'Top Alarms'") })
+                        Item("Memory use", "Biggest processes right now", { run("dumpsys meminfo | grep -A 15 'Total PSS by process'") })
+                        Item("Battery details", "What Android reports about the cell", { run("dumpsys battery") })
+                        Header("Maintenance")
                         Item("Trim app caches", "Frees storage", { run("pm trim-caches 999G") })
-                        Item("Optimize apps", "Recompiles apps; slow, do it while charging", { run("cmd package bg-dexopt-job") })
+                        Item("Optimize apps", "Slow; do it while charging", { run("cmd package bg-dexopt-job") })
                         OutlinedTextField(command, { command = it }, Modifier.fillMaxWidth().padding(16.dp), label = { Text("Shell command") })
                         Button({ if (command.isNotBlank()) run(command) }, Modifier.padding(horizontal = 16.dp)) { Text("Run") }
                     }
@@ -196,6 +207,8 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
                     val r = sh(if (freeze) "pm disable-user --user 0 $p" else "pm enable $p")
                     if (r.first == 0) save(limited, if (freeze) frozen + p else frozen - p) else output = r.second
                 } }) { Text(if (p in frozen) "Unfreeze" else "Freeze") }
+                TextButton({ act { output = sh("dumpsys deviceidle whitelist -$p").second.ifEmpty { "Not on the doze exemption list" } } }) { Text("Remove doze exemption") }
+                TextButton({ act { output = "Standby bucket: " + sh("am get-standby-bucket $p").second + "\n" + sh("cmd appops get $p RUN_ANY_IN_BACKGROUND").second } }) { Text("Check current limits") }
             } },
             confirmButton = { TextButton({ selected = null }) { Text("Close") } }
         )
