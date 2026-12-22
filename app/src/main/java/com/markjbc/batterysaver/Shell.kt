@@ -37,6 +37,19 @@ class Tweak(val title: String, val desc: String, val ns: String, val keys: List<
     }.all { it }
 }
 
+// Battery saver options, after tytydraco/Buoy. Both old and newer key spellings are sent; Android skips names it does not know.
+private val saver = listOf(
+    "advertise_is_enabled=true",
+    "disable_launch_boost=true", "launch_boost_disabled=true",
+    "disable_vibration=true", "vibration_disabled=true",
+    "disable_animation=true", "animation_disabled=true",
+    "disable_optional_sensors=true", "optional_sensors_disabled=true",
+    "disable_aod=true", "aod_disabled=true",
+    "enable_quick_doze=true", "quick_doze_enabled=true",
+    "force_all_apps_standby=true",
+    "enable_brightness_adjustment=true", "adjust_brightness_disabled=false", "adjust_brightness_factor=0.6"
+).joinToString(",")
+
 val tweaks = listOf(
     Tweak("Lock 60 Hz", "Stops the screen running at 90 Hz", "system", listOf("peak_refresh_rate", "min_refresh_rate"), "60.0"),
     Tweak("30 s screen timeout", "Screen turns off sooner", "system", listOf("screen_off_timeout"), "30000"),
@@ -48,5 +61,7 @@ val tweaks = listOf(
     Tweak("No ambient display", "Screen stays off for notifications", "secure", listOf("doze_enabled"), "0"),
     Tweak("No touch vibration", "Turns off haptic feedback", "system", listOf("haptic_feedback_enabled"), "0"),
     Tweak("No auto-rotate", "Lets the rotation sensor rest", "system", listOf("accelerometer_rotation"), "0", false),
-    Tweak("Faster animations", "Feels quicker; little battery effect", "global", listOf("window_animation_scale", "transition_animation_scale", "animator_duration_scale"), "0.5", false)
+    Tweak("Faster animations", "Feels quicker; little battery effect", "global", listOf("window_animation_scale", "transition_animation_scale", "animator_duration_scale"), "0.5", false),
+    Tweak("Strong battery saver", "While saver is on: dimmer, quicker doze, apps held back. Notifications may be late", "global", listOf("battery_saver_constants"), saver, false),
+    Tweak("Sticky battery saver", "Keeps saver on after you charge and unplug", "global", listOf("low_power_sticky"), "1", false)
 )
