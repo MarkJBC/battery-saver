@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -33,6 +34,20 @@ class MainActivity : ComponentActivity() {
         val running = Shizuku.pingBinder()
         ready = running && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         status = if (ready) "Shizuku is running and allowed" else if (running) "Tap to grant permission" else "Open Shizuku and tap Start"
+        unforce()
+    }
+
+    // Ends a doze forced by "Sleep now".
+    private fun unforce() {
+        val prefs = getSharedPreferences("saved", 0)
+        if (ready && prefs.getBoolean("forced", false)) MainScope().launch {
+            if (sh("dumpsys deviceidle unforce").first == 0) prefs.edit().remove("forced").apply()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        unforce()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,6 +72,7 @@ class MainActivity : ComponentActivity() {
 fun App(ready: Boolean, status: String, grant: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("saved", 0) }
+    fun stored(key: String) = prefs.getStringSet(key, emptySet())!!.toSet()
     val scope = rememberCoroutineScope()
     var tab by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
@@ -65,11 +81,13 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
     var command by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<String?>(null) }
     var apps by remember { mutableStateOf(listOf<Pair<String, String>>()) }
-    var limited by remember { mutableStateOf(prefs.getStringSet("limited", emptySet())!!.toSet()) }
-    var frozen by remember { mutableStateOf(prefs.getStringSet("frozen", emptySet())!!.toSet()) }
+    var limited by remember { mutableStateOf(stored("limited")) }
+    var frozen by remember { mutableStateOf(stored("frozen")) }
+    var blocked by remember { mutableStateOf(stored("blocked")) }
     val on = remember { mutableStateMapOf<String, Boolean>() }
     var level by remember { mutableIntStateOf(0) }
     var detail by remember { mutableStateOf("Reading battery") }
+    var drain by remember { mutableStateOf("Unplug to start measuring") }
     var temps by remember { mutableStateOf(listOf<Float>()) }
 
     fun work(block: suspend () -> Unit) {
@@ -79,13 +97,22 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
         scope.launch { try { block() } finally { busy = false } }
     }
     fun run(cmd: String) = work { val r = sh(cmd); output = r.second.ifEmpty { if (r.first == 0) "Done" else "Failed (${r.first})" }.take(6000) }
-    fun save(l: Set<String>, f: Set<String>) {
-        limited = l; frozen = f
-        prefs.edit().putStringSet("limited", l).putStringSet("frozen", f).apply()
+    fun save(key: String, value: Set<String>) {
+        prefs.edit().putStringSet(key, value).apply()
+        if (key == "limited") limited = value
+        if (key == "frozen") frozen = value
+        if (key == "blocked") blocked = value
     }
     suspend fun limit(p: String, yes: Boolean): Boolean {
+        // Recorded first, so a half-applied limit can still be restored.
+        if (yes) save("limited", limited + p)
         val r = sh("am set-standby-bucket $p ${if (yes) "restricted" else "active"} && cmd appops set $p RUN_ANY_IN_BACKGROUND ${if (yes) "ignore" else "allow"}")
-        if (r.first == 0) save(if (yes) limited + p else limited - p, frozen) else output = r.second
+        if (r.first != 0) output = r.second else if (!yes) save("limited", limited - p)
+        return r.first == 0
+    }
+    suspend fun network(p: String, block: Boolean): Boolean {
+        val r = sh("cmd connectivity set-chain3-enabled true && cmd connectivity set-package-networking-enabled ${!block} $p")
+        if (r.first == 0) save("blocked", if (block) blocked + p else blocked - p) else output = r.second
         return r.first == 0
     }
     suspend fun resolution(low: Boolean): Boolean {
@@ -95,9 +122,10 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
             val d = Regex("Physical density: (\\d+)").find(sh("wm density").second) ?: return false
             val (w, h) = s.destructured
             cmd = "wm size ${w.toInt() * 3 / 4}x${h.toInt() * 3 / 4} && wm density ${d.groupValues[1].toInt() * 3 / 4}"
+            prefs.edit().putBoolean("lowres", true).apply()
         }
         val ok = sh(cmd).first == 0
-        if (ok) prefs.edit().putBoolean("lowres", low).apply()
+        if (ok && !low) prefs.edit().remove("lowres").apply()
         return ok
     }
     suspend fun refresh() { tweaks.forEach { on[it.title] = it.isOn() } }
@@ -106,7 +134,7 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
     LaunchedEffect(Unit) {
         val pm = ctx.packageManager
         apps = pm.getInstalledApplications(0)
-            .filter { it.packageName != ctx.packageName && it.packageName != "moe.shizuku.privileged.api" && pm.getLaunchIntentForPackage(it.packageName) != null }
+            .filter { it.packageName != ctx.packageName && it.packageName != "moe.shizuku.privileged.api" && (it.packageName in frozen || pm.getLaunchIntentForPackage(it.packageName) != null) }
             .map { it.packageName to it.loadLabel(pm).toString() }
             .sortedBy { it.second.lowercase() }
     }
@@ -118,7 +146,19 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
                 level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
                 val t = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
                 temps = (temps + t).takeLast(60)
-                detail = "$t °C, ${i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)} mV, raw current ${bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)}"
+                // Android specifies microamps, but some phones report milliamps.
+                val raw = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                val ma = kotlin.math.abs(if (kotlin.math.abs(raw) > 20000) raw / 1000 else raw)
+                detail = "$t °C, ${i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)} mV, about $ma mA"
+                val now = System.currentTimeMillis()
+                if (i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0) {
+                    prefs.edit().remove("mark").apply()
+                    drain = "Unplug to start measuring"
+                } else {
+                    if (!prefs.contains("mark") || level > prefs.getInt("mark", 0)) prefs.edit().putInt("mark", level).putLong("since", now).apply()
+                    val minutes = (now - prefs.getLong("since", now)) / 60000
+                    drain = if (minutes < 15) "Measuring, check back after 15 minutes" else "%.1f%% per hour over %d min. Tap to restart".format((prefs.getInt("mark", level) - level) * 60f / minutes, minutes)
+                }
             }
             delay(3000)
         }
@@ -137,16 +177,19 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
                     0 -> item {
                         Gauge(level, detail, temps)
                         Item(if (ready) "Ready" else "Not ready", status, grant) { Icon(if (ready) Icons.Default.CheckCircle else Icons.Default.Warning, null) }
+                        Item("Drain meter", drain, { prefs.edit().remove("mark").apply() })
                         Item("One-tap boost", "Applies the recommended tweaks", { work {
-                            val failed = tweaks.filter { it.boost && !it.set(true, prefs) }
+                            val failed = tweaks.filter { it.boost && !(it.set(true, prefs) && it.isOn()) }
                             refresh()
-                            output = if (failed.isEmpty()) "Boost applied" else "Failed: " + failed.joinToString { it.title }
+                            output = if (failed.isEmpty()) "Boost applied" else "Did not apply: " + failed.joinToString { it.title }
                         } }) { Icon(Icons.Default.PlayArrow, null) }
-                        Item("Restore everything", "Undoes tweaks, limits, freezes and resolution", { work {
+                        Item("Restore everything", "Undoes tweaks and app changes", { work {
                             var ok = true
                             tweaks.forEach { t -> if (t.keys.any { prefs.contains("${t.ns}:$it") }) ok = t.set(false, prefs) && ok }
                             limited.toList().forEach { ok = limit(it, false) && ok }
-                            frozen.toList().forEach { if (sh("pm enable $it").first == 0) save(limited, frozen - it) else ok = false }
+                            blocked.toList().forEach { ok = network(it, false) && ok }
+                            frozen.toList().forEach { if (sh("pm enable $it").first == 0) save("frozen", frozen - it) else ok = false }
+                            stored("exempt").forEach { if (sh("dumpsys deviceidle whitelist +$it").first == 0) save("exempt", stored("exempt") - it) else ok = false }
                             if (prefs.getBoolean("lowres", false)) ok = resolution(false) && ok
                             refresh()
                             output = if (ok) "Restored" else "Some items could not be restored"
@@ -157,26 +200,35 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
                         if (n == 4) Header("Radios")
                         if (n == 7) Header("Display and feel")
                         Item(t.title, t.desc) {
-                            Switch(on[t.title] == true, { v -> work { if (!t.set(v, prefs)) output = "Your phone rejected this change"; on[t.title] = t.isOn() } })
+                            Switch(on[t.title] == true, { v -> work {
+                                val sent = t.set(v, prefs)
+                                on[t.title] = t.isOn()
+                                if (!sent || (v && on[t.title] != true)) output = "Your phone did not accept this change"
+                            } })
                         }
                     }
                     2 -> {
                         item { OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(16.dp), label = { Text("Search apps") }) }
                         items(apps.filter { it.second.contains(query, true) }) { (p, label) ->
-                            Item(label, if (p in frozen) "Frozen" else if (p in limited) "Background limited" else p, { selected = p })
+                            val state = listOfNotNull("Frozen".takeIf { p in frozen }, "Background limited".takeIf { p in limited }, "Internet blocked".takeIf { p in blocked })
+                            Item(label, if (state.isEmpty()) p else state.joinToString(), { selected = p })
                         }
                     }
                     else -> item {
                         Header("Save power now")
-                        Item("Sleep now", "Screen off and force deep doze", { run("input keyevent 223; sleep 2; dumpsys deviceidle force-idle") })
+                        Item("Sleep now", "Forces deep doze. Open this app after waking to end it", { work {
+                            prefs.edit().putBoolean("forced", true).apply()
+                            output = sh("input keyevent 223; sleep 2; dumpsys deviceidle force-idle").second
+                        } })
                         Item("Stop limited apps", "Force-stops every app you limited", { if (limited.isNotEmpty()) run(limited.joinToString("; ") { "am force-stop $it" }) })
                         Item("Clear background processes", "Frees cached processes", { run("am kill-all") })
                         Item("Battery saver on", "Works when unplugged", { run("cmd power set-mode 1") })
                         Item("Battery saver off", "Back to normal power mode", { run("cmd power set-mode 0") })
                         Header("Screen resolution")
-                        Item("Lower to 75%", "Less work for the graphics chip; text may look softer", { work { output = if (resolution(true)) "Lowered" else "Could not change resolution" } })
+                        Item("Lower to 75%", "Text may look softer", { work { output = if (resolution(true)) "Lowered" else "Could not change resolution" } })
                         Item("Back to full", "Resets size and density", { work { output = if (resolution(false)) "Reset" else "Could not reset" } })
                         Header("Find the drain")
+                        Item("Screen on and off drain", "Android’s own totals since last charge", { run("dumpsys batterystats --charged | grep -E 'Time on battery|Screen on:|Screen off discharge|Screen on discharge'") })
                         Item("Power usage", "Estimated use since last charge", { run("dumpsys batterystats --charged | grep -A 25 'Estimated power use'") })
                         Item("Wake locks", "What is keeping the phone awake", { run("dumpsys power | grep -A 20 'Wake Locks:'") })
                         Item("Alarms", "Apps that wake the phone most", { run("dumpsys alarm | grep -A 15 'Top Alarms'") })
@@ -199,15 +251,21 @@ fun App(ready: Boolean, status: String, grant: () -> Unit) {
             onDismissRequest = { selected = null },
             title = { Text(apps.firstOrNull { it.first == p }?.second ?: p) },
             text = { Column {
-                Text("Limiting or freezing messengers, keyboard or phone apps can break them.")
+                Text("Changing messengers, keyboard or phone apps can break them.")
                 TextButton({ act { limit(p, p !in limited) } }) { Text(if (p in limited) "Allow background" else "Limit background") }
+                TextButton({ act { network(p, p !in blocked) } }) { Text(if (p in blocked) "Allow internet" else "Block internet until reboot") }
+                if (p in blocked) TextButton({ act { network(p, true) } }) { Text("Block again after reboot") }
                 TextButton({ act { output = sh("am force-stop $p").second.ifEmpty { "Stopped" } } }) { Text("Force stop") }
                 TextButton({ act {
                     val freeze = p !in frozen
                     val r = sh(if (freeze) "pm disable-user --user 0 $p" else "pm enable $p")
-                    if (r.first == 0) save(limited, if (freeze) frozen + p else frozen - p) else output = r.second
+                    if (r.first == 0) save("frozen", if (freeze) frozen + p else frozen - p) else output = r.second
                 } }) { Text(if (p in frozen) "Unfreeze" else "Freeze") }
-                TextButton({ act { output = sh("dumpsys deviceidle whitelist -$p").second.ifEmpty { "Not on the doze exemption list" } } }) { Text("Remove doze exemption") }
+                TextButton({ act {
+                    val r = sh("dumpsys deviceidle whitelist -$p").second
+                    if (r.startsWith("Removed")) save("exempt", stored("exempt") + p)
+                    output = r.ifEmpty { "Not on the doze exemption list" }
+                } }) { Text("Remove doze exemption") }
                 TextButton({ act { output = "Standby bucket: " + sh("am get-standby-bucket $p").second + "\n" + sh("cmd appops get $p RUN_ANY_IN_BACKGROUND").second } }) { Text("Check current limits") }
             } },
             confirmButton = { TextButton({ selected = null }) { Text("Close") } }
